@@ -12,8 +12,11 @@ services:
       BACKFILL_INTERVAL: "0.2"
       # 设为 true 时容器启动即开始后台自动回填；默认 false，在 /docs 手动分批演示
       AUTO_START_BACKFILL: "false"
+      # 换库候选副本只允许从 APP_DATA_DIR 选择；
+      # entrypoint 会在该目录播种 legacy.db（初始）与 legacy_replica.db（补发副本样例），
+      # 通过 POST /api/admin/source/switch 在两份只读副本间切换，重启沿用最近一次切换。
     volumes:
-      # 旧库样例与新库都落在宿主机，重启不丢数据、回填可续跑
+      # 初始旧库、补发副本与新库都落在宿主机，重启不丢数据、回填可续跑、换库记录可恢复
       - ./data:/app/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]

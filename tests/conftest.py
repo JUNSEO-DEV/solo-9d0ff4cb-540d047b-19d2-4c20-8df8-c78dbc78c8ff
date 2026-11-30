@@ -1,7 +1,6 @@
 """pytest 全局夹具：每个用例使用独立临时数据目录，互不污染。"""
 from __future__ import annotations
 
-import dataclasses
 import os
 import sqlite3
 import sys
@@ -17,7 +16,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from app.config import settings  # noqa: E402
-from app.database import init_db  # noqa: E402
+from app.database import init_db, reset_active_legacy_path  # noqa: E402
 
 LEGACY_ROWS = [
     ("WB0001", "BOX-A1,BOX-A2,BOX-A3", 1),
@@ -48,6 +47,45 @@ def _seed_legacy(path: str) -> None:
         conn.close()
 
 
+def make_replica(
+    tmp_path,
+    filename: str,
+    rows: list[tuple[str, str, int]],
+    *,
+    table: str = "legacy_waybills",
+    create_table: bool = True,
+) -> str:
+    """在测试数据目录里造一份候选副本，返回其绝对路径。"""
+    path = str(tmp_path / filename)
+    conn = sqlite3.connect(path)
+    try:
+        if create_table:
+            conn.execute(
+                f"CREATE TABLE {table} ("
+                "code TEXT PRIMARY KEY, boxes_csv TEXT NOT NULL DEFAULT '', "
+                "revision INTEGER NOT NULL DEFAULT 1)"
+            )
+            if table != "legacy_waybills":
+                conn.execute(
+                    "CREATE TABLE legacy_waybills ("
+                    "code TEXT PRIMARY KEY, boxes_csv TEXT NOT NULL DEFAULT '', "
+                    "revision INTEGER NOT NULL DEFAULT 1)"
+                )
+        conn.executemany(
+            f"INSERT INTO {table}(code, boxes_csv, revision) VALUES (?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
+
+def base_rows() -> list[tuple[str, str, int]]:
+    """当前副本的一份可变拷贝，方便测试改造出候选副本。"""
+    return list(LEGACY_ROWS)
+
+
 @pytest.fixture()
 def client(tmp_path):
     """全新数据目录 + TestClient。"""
@@ -56,8 +94,11 @@ def client(tmp_path):
     _seed_legacy(legacy_path)
 
     # settings 是 frozen dataclass，用底层方式改指向临时库
+    object.__setattr__(settings, "data_dir", str(tmp_path))
     object.__setattr__(settings, "legacy_db_path", legacy_path)
     object.__setattr__(settings, "boxes_db_path", boxes_path)
+    # 运行时旧库状态同步指向临时库、代际归零
+    reset_active_legacy_path(legacy_path)
 
     init_db()
 

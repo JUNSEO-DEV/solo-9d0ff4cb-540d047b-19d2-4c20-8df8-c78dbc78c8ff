@@ -6,6 +6,9 @@
   C. 旧端过期提交：409、当前箱号保留、拿新修订号重试成功
   D. 重启续跑：processing 回收、进度不丢
   E. 后台回填线程与在线改箱并发不冲突
+  F. 换库：副本被拒（漏单/降级/同修订改箱，报原因列单号、原副本不动）、
+     合格副本切换成功（新单可查可回填、改箱按新副本物化）、
+     切换与回填交错（切换前认领的回填不落旧副本箱号，回滚后以新副本重试）
 
 用法： PYTHONPATH=.pydeps python3 scripts/smoke_test.py
 """
@@ -38,6 +41,9 @@ def main() -> int:
     legacy_path = os.path.join(tmp, "legacy.db")
     boxes_path = os.path.join(tmp, "boxes.db")
 
+    # 换库候选只能从数据目录选择：让数据目录就是临时目录（须在导入 app.config 前设置）
+    os.environ["APP_DATA_DIR"] = tmp
+
     # ---- 播种旧库样例（含空串、空白、重复） ----
     sample = [
         ("WB0001", "BOX-A1,BOX-A2,BOX-A3", 1),
@@ -66,6 +72,7 @@ def main() -> int:
     from app.main import app
     from app.database import init_db
     from app import backfill
+    from app import source_switch
 
     # 环境变量在 settings 实例化前已就绪（本进程首次导入）
     check("配置指向临时库", settings.legacy_db_path == legacy_path)
@@ -162,6 +169,100 @@ def main() -> int:
               final_st["done"] == 6 and final_st["pending"] == 0
               and all(f"BOX-LIVE-{i}" in w6["boxes"] for i in range(10)),
               f"mid={mid_st}, final={final_st}, w6_rev={w6['revision']}")
+
+        # ---- F. 换库（新数据目录重新演示，便于精确控制回填进度） ----
+        boxes4 = os.path.join(tmp, "boxes4.db")
+        os.environ["BOXES_DB_PATH"] = boxes4
+        object.__setattr__(settings, "boxes_db_path", boxes4)
+        init_db()
+        backfill.seed_pending()
+
+        def make_copy(name, rows):
+            p = os.path.join(tmp, name)
+            cc = sqlite3.connect(p)
+            cc.execute("CREATE TABLE legacy_waybills "
+                       "(code TEXT PRIMARY KEY, boxes_csv TEXT, revision INTEGER)")
+            cc.executemany("INSERT INTO legacy_waybills VALUES (?,?,?)", rows)
+            cc.commit()
+            cc.close()
+            return name
+
+        base = list(sample)
+
+        # F1 漏单副本被拒：原因 + 单号，原副本保持生效
+        miss_rows = [r for r in base if r[0] != "WB0003"]
+        make_copy("missing.db", miss_rows)
+        r = c.post("/api/admin/source/switch", json={"filename": "missing.db"})
+        check("F1a 漏单副本被拒并列出单号",
+              r.status_code == 409 and r.json()["reason"] == "missing_waybills"
+              and r.json()["waybill_codes"] == ["WB0003"], str(r.json()))
+        check("F1b 拒绝后原副本不变",
+              c.get("/api/admin/source").json()["active_filename"] == "legacy.db")
+
+        # F2 修订号降级被拒（WB0005 当前 revision=3，候选降到 2）
+        down_rows = [(code_, csv_, 2 if code_ == "WB0005" else rev_)
+                     for code_, csv_, rev_ in base]
+        make_copy("down.db", down_rows)
+        r = c.post("/api/admin/source/switch", json={"filename": "down.db"})
+        check("F2 修订号降级被拒并列出单号",
+              r.status_code == 409 and r.json()["reason"] == "revision_downgrade"
+              and r.json()["waybill_codes"] == ["WB0005"], str(r.json()))
+
+        # F3 同修订改箱（未上调修订号）被拒
+        mm_rows = [(code_, "BOX-A1,BOX-A2,BOX-A99" if code_ == "WB0001" else csv_, rev_)
+                   for code_, csv_, rev_ in base]
+        make_copy("mismatch.db", mm_rows)
+        r = c.post("/api/admin/source/switch", json={"filename": "mismatch.db"})
+        check("F3 同修订箱号不一致被拒",
+              r.status_code == 409
+              and r.json()["reason"] == "boxes_mismatch_same_revision"
+              and r.json()["waybill_codes"] == ["WB0001"], str(r.json()))
+
+        # F4 合格副本：高修订改箱 + 新单
+        good_rows = []
+        bump = {"WB0002": ("BOX-B1,BOX-B2X,BOX-B3", 3), "WB0006": ("BOX-F1,BOX-F2,BOX-F3", 2)}
+        for code_, csv_, rev_ in base:
+            if code_ in bump:
+                csv_, rev_ = bump[code_]
+            good_rows.append((code_, csv_, rev_))
+        good_rows.append(("WB0011", "BOX-K1,BOX-K2", 1))
+        make_copy("replica.db", good_rows)
+
+        # 回填先认领一批（WB0001,WB0002），制造"切换前已启动"的回填
+        claimed = backfill.claim_batch(2)
+        check("F4a 切换前已认领回填批次", claimed == ["WB0001", "WB0002"], str(claimed))
+        r = c.post("/api/admin/source/switch",
+                   json={"filename": "replica.db", "reason": "冒烟补发换库"})
+        body = r.json()
+        check("F4b 合格副本切换成功", r.status_code == 200 and body["switched"] is True
+              and body["requeued_processing"] == 2, str(body))
+        check("F4c 新单补登 pending", body["new_pending_registered"] == 1)
+        # 切换后读视图立刻来自新副本
+        v2 = c.get("/api/legacy/waybills/WB0002").json()
+        check("F4d 改箱运单读新副本", v2["boxes"] == ["BOX-B1", "BOX-B2X", "BOX-B3"]
+              and v2["revision"] == 3, str(v2))
+        v11 = c.get("/api/legacy/waybills/WB0011").json()
+        check("F4e 新单可查", v11["boxes"] == ["BOX-K1", "BOX-K2"] and v11["backfilled"] is False)
+
+        # F5 继续回填：旧批次被回收为 pending，全部以新副本物化，旧副本箱号不落库
+        batch = c.post("/api/admin/backfill/run?batch_size=50").json()
+        check("F5a 回填全部完成且无失败", batch["finished"] is True and batch["failed"] == 0, str(batch))
+        v2d = c.get("/api/legacy/waybills/WB0002").json()
+        check("F5b 旧副本箱号未落库，按新副本物化",
+              v2d["backfilled"] is True and "BOX-B2" not in v2d["boxes"]
+              and v2d["boxes"] == ["BOX-B1", "BOX-B2X", "BOX-B3"], str(v2d))
+        v11d = c.get("/api/legacy/waybills/WB0011").json()
+        check("F5c 新单可回填", v11d["backfilled"] is True and v11d["boxes"] == ["BOX-K1", "BOX-K2"])
+        # 已有明细的运单不被新副本覆盖（明细为准）
+        v1 = c.get("/api/legacy/waybills/WB0001").json()
+        check("F5d 先回填明细保持为准", v1["boxes"] == ["BOX-A1", "BOX-A2", "BOX-A3"])
+
+        # F6 重启沿用切换副本
+        restored = source_switch.restore_on_startup()
+        check("F6a 重启恢复到切换副本",
+              restored is not None and os.path.basename(restored["path"]) == "replica.db")
+        check("F6b 重启后仍读新副本",
+              c.get("/api/legacy/waybills/WB0011").json()["boxes"] == ["BOX-K1", "BOX-K2"])
 
     n_fail = sum(1 for r in results if r[0] == FAIL)
     print(f"\n冒烟自测结束: {len(results) - n_fail}/{len(results)} 通过"

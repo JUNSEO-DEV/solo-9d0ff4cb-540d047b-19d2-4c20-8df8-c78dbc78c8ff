@@ -3,6 +3,8 @@
 set -e
 
 python scripts/seed_legacy.py
+# 换库演示样例：已关闭的补发副本（含改箱与新单），通过 /api/admin/source/switch 切换
+python scripts/seed_replica.py
 
 # 可选：容器启动后自动开始后台回填（默认关闭，便于在 /docs 手动分批演示）
 if [ "${AUTO_START_BACKFILL:-false}" = "true" ]; then

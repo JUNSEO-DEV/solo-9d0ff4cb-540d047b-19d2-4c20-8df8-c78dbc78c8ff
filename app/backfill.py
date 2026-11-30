@@ -4,16 +4,17 @@
   * 认领与物化分开事务：每张运单独立提交，批内单张失败不影响其他运单；
   * 物化复用 services.materialize_locked，明细已存在则跳过（只补登 done），
     因此在线改箱过的运单不会被旧字符串覆盖；
-  * 进度全部落盘在 backfill_state，后台线程只做"不断跑小批次"，进程重启后可继续。
+  * 进度全部落盘在 backfill_state，后台线程只做"不断跑小批次"，进程重启后可继续；
+  * 换库交错：若事务连接打开于换库之前，物化提交前抛 LegacySourceChanged 整体回滚，
+    本模块换新副本重连重试；重试耗尽则把该单退回 pending，绝不落旧副本箱号。
 """
 from __future__ import annotations
 
 import threading
-import time
 from typing import Any
 
 from .config import settings
-from .database import get_conn, transaction, write_lock
+from .database import LegacySourceChanged, get_conn, transaction, write_lock
 from .services import WaybillNotFound, materialize_locked
 
 
@@ -70,20 +71,42 @@ def run_batch(batch_size: int) -> dict[str, Any]:
     materialized = 0
     skipped = 0
     failed = 0
+    retried_after_switch = 0
     for code in codes:
-        try:
-            with write_lock, get_conn() as conn, transaction(conn):
-                created = materialize_locked(conn, code)
-            if created:
-                materialized += 1
-            else:
-                skipped += 1
-        except WaybillNotFound:
-            failed += 1
-            _mark_failed(code, "旧库与新库均不存在该运单")
-        except Exception as exc:  # 单张失败落 failed，批次继续
-            failed += 1
-            _mark_failed(code, f"{type(exc).__name__}: {exc}")
+        # 换库交错：本批次可能认领于切换之前。物化提交前若发现连接挂的是旧副本，
+        # LegacySourceChanged 会让整个事务回滚（旧副本箱号绝不落库），
+        # 然后用新副本重连重试一次；新副本里已没有该单时按 failed 登记。
+        attempts = 2
+        while True:
+            try:
+                with write_lock, get_conn() as conn, transaction(conn):
+                    created = materialize_locked(conn, code)
+                if created:
+                    materialized += 1
+                else:
+                    skipped += 1
+                break
+            except LegacySourceChanged:
+                retried_after_switch += 1
+                attempts -= 1
+                if attempts <= 0:
+                    # 代际回滚后仍未成功：把状态退回 pending，避免卡死在 processing，
+                    # 下一批（或重启回收）会以新副本重新尝试
+                    with write_lock, get_conn() as rconn, transaction(rconn):
+                        rconn.execute(
+                            "UPDATE backfill_state SET state='pending', error=NULL, "
+                            "updated_at=datetime('now') WHERE waybill_code=? AND state='processing'",
+                            (code,),
+                        )
+                    break
+            except WaybillNotFound:
+                failed += 1
+                _mark_failed(code, "旧库与新库均不存在该运单")
+                break
+            except Exception as exc:  # 单张失败落 failed，批次继续
+                failed += 1
+                _mark_failed(code, f"{type(exc).__name__}: {exc}")
+                break
 
     status = get_status()
     return {
@@ -91,6 +114,7 @@ def run_batch(batch_size: int) -> dict[str, Any]:
         "materialized": materialized,
         "skipped_already_materialized": skipped,
         "failed": failed,
+        "retried_after_source_switch": retried_after_switch,
         "done_total": status["done"],
         "pending_total": status["pending"],
         "processed_codes": codes,

@@ -9,7 +9,12 @@ from __future__ import annotations
 
 import sqlite3
 
-from .database import get_conn, transaction, write_lock
+from .database import (
+    assert_connection_fresh,
+    get_conn,
+    transaction,
+    write_lock,
+)
 
 
 class WaybillNotFound(Exception):
@@ -99,7 +104,11 @@ def materialize_locked(conn: sqlite3.Connection, code: str) -> bool:
 
     返回 True 表示本次新物化；False 表示明细已存在（在线改箱抢先物化、或重复回填）。
     已存在时绝不重写明细——这是"回填不能把已移除箱号写回来"的关键保证。
+
+    换库防护：若该连接打开于旧库切换之前，直接抛 LegacySourceChanged，
+    由上层（回填）换新副本重连重试，绝不把旧副本的箱号落库。
     """
+    assert_connection_fresh(conn)
     existing = _detail_row(conn, code)
     if existing is not None:
         # 明细为准：只补登回填状态，箱号一个都不动
@@ -167,6 +176,7 @@ def replace_boxes(code: str, expected_revision: int, boxes: list[str]) -> dict:
     """旧端整单换箱：乐观锁校验修订号，过期则整体回滚、当前箱号原样保留。"""
     code = _validate_code(code)
     with write_lock, get_conn() as conn, transaction(conn):
+        assert_connection_fresh(conn)
         materialize_locked(conn, code)
         row = _detail_row(conn, code)
         current_boxes = _detail_boxes(conn, row["id"])
@@ -190,6 +200,7 @@ def _mutate_box(code: str, box_no: str, action: str) -> dict:
     """扫描端逐箱增删的共同实现；幂等，无实际变更时不推进修订号。"""
     code = _validate_code(code)
     with write_lock, get_conn() as conn, transaction(conn):
+        assert_connection_fresh(conn)
         materialize_locked(conn, code)
         row = _detail_row(conn, code)
         existing = set(_detail_boxes(conn, row["id"]))
@@ -236,6 +247,7 @@ def create_waybill(code: str, boxes: list[str]) -> dict:
     """演示用：直接登记一张以明细为准的运单（旧库里不存在）。"""
     code = _validate_code(code)
     with write_lock, get_conn() as conn, transaction(conn):
+        assert_connection_fresh(conn)
         if _detail_row(conn, code) is not None or _legacy_row(conn, code) is not None:
             raise ValueError(f"运单已存在: {code}")
         cur = conn.execute(

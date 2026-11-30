@@ -63,6 +63,9 @@ class BackfillBatchResult(BaseModel):
     materialized: int
     skipped_already_materialized: int
     failed: int
+    retried_after_source_switch: int = Field(
+        default=0, description="因换库回滚并以新副本重连重试的次数"
+    )
     done_total: int
     pending_total: int
     processed_codes: list[str]
@@ -85,3 +88,38 @@ class LegacyWaybillPayload(BaseModel):
     code: str
     boxes_csv: str
     revision: int
+
+
+class SourceSwitchRequest(BaseModel):
+    """换库请求：数据目录内的候选副本文件名。"""
+
+    filename: str = Field(description="数据目录内的 SQLite 副本文件名，如 legacy_copy.db")
+    reason: str | None = Field(default=None, description="可选备注（值班原因）")
+
+
+class SourceSwitchResult(BaseModel):
+    switched: bool
+    filename: str
+    path: str
+    sha256: str
+    generation: int
+    checked_waybills: list[str] = Field(description="切换时仍无明细、参与校验的运单")
+    requeued_processing: int = Field(
+        default=0, description="切换前已认领未物化、被回收为 pending 的运单数"
+    )
+    new_pending_registered: int
+
+
+class SourceCandidate(BaseModel):
+    filename: str
+    size_bytes: int
+    valid: bool
+    invalid_reason: str | None = None
+
+
+class SourceStatus(BaseModel):
+    active_filename: str
+    active_path: str
+    generation: int
+    switch_count: int
+    history: list[dict]

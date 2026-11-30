@@ -1,4 +1,4 @@
-"""FastAPI 入口：旧端、扫描端、回填管理端三组读写入口。"""
+"""FastAPI 入口：旧端、扫描端、回填管理端、换库管理端四组读写入口。"""
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from . import backfill, services
+from . import backfill, services, source_switch
 from .database import init_db
 from .models import (
     BackfillBatchResult,
@@ -15,6 +15,10 @@ from .models import (
     LegacyReplaceRequest,
     LegacyWaybillPayload,
     ScanResult,
+    SourceCandidate,
+    SourceStatus,
+    SourceSwitchRequest,
+    SourceSwitchResult,
     WaybillView,
 )
 
@@ -22,6 +26,10 @@ from .models import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    # 重启沿用最近一次成功切换的副本（无记录则用配置中的初始旧库）
+    restored = source_switch.restore_on_startup()
+    if restored is not None:
+        print(f"[startup] 沿用最近切换的旧库副本: {restored['path']} (代际 {restored['generation']})")
     backfill.seed_pending()
     yield
     backfill.stop_runner()
@@ -33,9 +41,10 @@ app = FastAPI(
         "旧库逗号分隔箱号串 → SQLite 明细行。\n\n"
         "- 旧端：整单读 / 凭修订号整单换箱（乐观锁，过期退回并保留当前箱号）\n"
         "- 扫描端：逐箱增删\n"
-        "- 管理端：分批回填，可与在线改箱交错，重启续跑"
+        "- 管理端：分批回填，可与在线改箱交错，重启续跑\n"
+        "- 换库：回填途中可切换到数据目录内已关闭的只读 SQLite 副本，重启沿用"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -184,6 +193,53 @@ def admin_backfill_status() -> dict:
 def admin_retry_failed() -> dict:
     n = backfill.retry_failed()
     return {"reset": n}
+
+
+# ---------------------------------------------------------------- 换库管理
+
+@app.get(
+    "/api/admin/source/candidates",
+    response_model=list[SourceCandidate],
+    summary="换库：列出数据目录内可选的 SQLite 副本",
+    tags=["换库管理"],
+)
+def admin_list_sources() -> list[dict]:
+    return source_switch.list_candidates()
+
+
+@app.get(
+    "/api/admin/source",
+    response_model=SourceStatus,
+    summary="换库：查看当前生效副本、代际与切换历史",
+    tags=["换库管理"],
+)
+def admin_source_status() -> dict:
+    return source_switch.get_source_status()
+
+
+@app.post(
+    "/api/admin/source/switch",
+    response_model=SourceSwitchResult,
+    summary=(
+        "换库：切换到数据目录内已关闭的只读副本（校验漏单/修订号/同修订箱号，"
+        "拒绝时保留原副本并列出涉及单号）"
+    ),
+    tags=["换库管理"],
+)
+def admin_switch_source(payload: SourceSwitchRequest):
+    try:
+        return source_switch.switch_legacy_source(payload.filename, payload.reason)
+    except source_switch.SwitchRejected as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": exc.message,
+                "reason": exc.reason,
+                "waybill_codes": exc.waybill_codes,
+                "active_unchanged": True,
+                "active_filename": source_switch.get_source_status()["active_filename"],
+            },
+        )
 
 
 # ---------------------------------------------------------------- 演示辅助
